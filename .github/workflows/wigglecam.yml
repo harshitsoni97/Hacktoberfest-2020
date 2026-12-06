@@ -1,0 +1,30 @@
+name: WiggleCam APK
+
+on:
+  push:
+    paths:
+      - 'Mini-Projects/Kotlin/WiggleCam/**'
+      - '.github/workflows/wigglecam.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Mini-Projects/Kotlin/WiggleCam
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WiggleCam-apk
+          path: Mini-Projects/Kotlin/WiggleCam/app/build/outputs/apk/release/*.apk
