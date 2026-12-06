@@ -23,7 +23,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.Locale
@@ -67,13 +66,13 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
-    private var syncReaders: List<Pair<Lens, ImageReader>> = emptyList()
     private var sweepReader: ImageReader? = null
     private var openedChars: CameraCharacteristics? = null
 
     private val extraDevices = mutableListOf<CameraDevice>()
     private val extraSessions = mutableListOf<CameraCaptureSession>()
     private var streams: List<Stream> = emptyList()
+    private var streamsLogical = false
     @Volatile private var lostCamera: String? = null
 
     /** Human-readable log of the last attempt to set up simultaneous capture. */
@@ -133,29 +132,8 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
 
     /** Captures every selected lens at the same instant (whichever sync method is active). */
     suspend fun captureSync(deviceDeg: Int): Pair<List<CapturedFrame>, String> = mutex.withLock {
-        if (streams.isNotEmpty()) return captureMulti(deviceDeg)
-        val dev = device ?: error("Camera closed")
-        val s = session ?: error("No session")
-        val surface = previewSurface ?: error("No preview")
-        val waits = syncReaders.map { (lens, reader) ->
-            val d = CompletableDeferred<YuvFrame>()
-            reader.setOnImageAvailableListener({ rd ->
-                val img = rd.acquireNextImage() ?: return@setOnImageAvailableListener
-                try { if (!d.isCompleted) d.complete(YuvFrame.copy(img)) } finally { img.close() }
-            }, handler)
-            lens to d
-        }
-        val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(surface)
-            syncReaders.forEach { addTarget(it.second.surface) }
-        }.build()
-        s.capture(req, null, handler)
-        val yuv = withTimeout(6000) { waits.map { it.second.await() } }
-        val skewMs = (yuv.maxOf { it.timestampNs } - yuv.minOf { it.timestampNs }) / 1e6
-        val frames = withContext(Dispatchers.Default) {
-            waits.zip(yuv).map { (w, f) -> frameOf(w.first, f, deviceDeg) }
-        }
-        frames to String.format(Locale.US, "Simultaneous capture (one request), sensor spread %.1f ms", skewMs)
+        if (streams.isEmpty()) error("Simultaneous capture is not set up")
+        captureStreams(deviceDeg)
     }
 
     /** Opens each lens on its own and grabs one frame from each, in order. */
@@ -236,12 +214,14 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         val surface = previewSurface ?: return null
         var createBudget = 16
         var rejected = 0
+        var deadSessions = 0
         val sets = lensSets(lenses)
 
         suspend fun attempt(set: List<Lens>, physicalPreview: Boolean, cap: Int, force: Boolean): String? {
+            if (deadSessions >= 3) return null
             val readers = set.mapNotNull { l ->
                 val s = chooseYuvSize(l.yuvSizes, cap) ?: return@mapNotNull null
-                l to ImageReader.newInstance(s.width, s.height, ImageFormat.YUV_420_888, 2)
+                l to ImageReader.newInstance(s.width, s.height, ImageFormat.YUV_420_888, 4)
             }
             if (readers.size != set.size) { readers.forEach { it.second.close() }; return null }
             val outputs = mutableListOf(OutputConfiguration(surface).apply { if (physicalPreview) setPhysicalCameraId(set[0].id) })
@@ -264,9 +244,31 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
                 return null
             }
             session = s
-            syncReaders = readers
-            repeat(listOf(surface))
             val desc = readers.joinToString(" + ") { (l, r) -> "${l.zoomLabel} ${r.width}x${r.height}" }
+            val built = readers.map { (l, r) -> attachStream(l, r) }
+            streams = built
+            val dead = try {
+                val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(surface)
+                    built.forEach { addTarget(it.reader.surface) }
+                    applyAf(this)
+                }.build()
+                s.setRepeatingRequest(req, null, handler)
+                awaitStreams(2500)
+            } catch (e: Exception) {
+                built
+            }
+            if (dead.isNotEmpty()) {
+                log += "Logical camera accepted $desc but ${dead.joinToString { it.lens.zoomLabel }} sent no frames"
+                runCatching { s.stopRepeating() }
+                runCatching { s.close() }
+                session = null
+                built.forEach { runCatching { it.reader.close() } }
+                streams = emptyList()
+                deadSessions++
+                return null
+            }
+            streamsLogical = true
             val partial = if (set.size < lenses.size) " (phone refused all ${lenses.size} at once)" else ""
             log += "Logical camera accepted: $desc${if (physicalPreview) ", preview on ${set[0].zoomLabel}" else ""}"
             return "✓ Simultaneous: $desc$partial"
@@ -279,6 +281,7 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         for (set in sets.take(3)) for (cap in intArrayOf(1920, 1280, 640)) {
             attempt(set, false, cap, force = true)?.let { return it }
         }
+        if (deadSessions > 0) log += "Gave up on the logical camera: it accepts setups but doesn't feed every lens"
         log += "Logical camera rejected $rejected stream combinations (sizes ${SYNC_TIERS.last()}–${SYNC_TIERS.first()}, " +
             "${sets.size} lens sets, preview on logical and physical)"
         return null
@@ -312,19 +315,8 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
                     val (lens, dev, route) = o
                     val size = chooseYuvSize(lens.yuvSizes, 1920) ?: error("No YUV size for ${lens.zoomLabel}")
                     val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
-                    val stream = Stream(lens, reader)
-                    built += stream
+                    built += attachStream(lens, reader)
                     streams = built.toList()
-                    reader.setOnImageAvailableListener({ rd ->
-                        val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        try {
-                            stream.seen++
-                            if (stream.armed) synchronized(stream.frames) {
-                                stream.frames.addLast(YuvFrame.copy(img))
-                                while (stream.frames.size > 4) stream.frames.removeFirst()
-                            }
-                        } finally { img.close() }
-                    }, handler)
                     val outs = mutableListOf(OutputConfiguration(reader.surface).apply { route?.let { setPhysicalCameraId(it) } })
                     if (i == 0) outs.add(0, OutputConfiguration(surface))
                     val s = createSession(dev, outs)
@@ -337,11 +329,10 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
                     s.setRepeatingRequest(req, null, handler)
                 }
                 // Every lens must actually deliver frames, and none may have been evicted.
-                val ok = withTimeoutOrNull(3000) {
-                    while (streams.any { it.seen < 3 } && lostCamera == null) delay(20)
-                    lostCamera == null
-                } ?: false
-                if (!ok) error(lostCamera?.let { "camera $it was shut off when another lens opened" } ?: "a lens delivered no frames")
+                val dead = awaitStreams(3000)
+                if (lostCamera != null) error("camera $lostCamera was shut off when another lens opened")
+                if (dead.isNotEmpty()) error("${dead.joinToString { it.lens.zoomLabel }} delivered no frames")
+                streamsLogical = false
                 val desc = set.joinToString(" + ") { it.zoomLabel }
                 val partial = if (set.size < lenses.size) " (phone refused all ${lenses.size})" else ""
                 log += "Multi-device accepted: $desc"
@@ -353,11 +344,39 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         return null
     }
 
-    private suspend fun captureMulti(deviceDeg: Int): Pair<List<CapturedFrame>, String> {
+    private fun attachStream(lens: Lens, reader: ImageReader): Stream {
+        val stream = Stream(lens, reader)
+        reader.setOnImageAvailableListener({ rd ->
+            val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                stream.seen++
+                if (stream.armed) synchronized(stream.frames) {
+                    stream.frames.addLast(YuvFrame.copy(img))
+                    while (stream.frames.size > 4) stream.frames.removeFirst()
+                }
+            } finally { img.close() }
+        }, handler)
+        return stream
+    }
+
+    /** Waits until every stream has delivered a few frames; returns the ones that didn't. */
+    private suspend fun awaitStreams(timeoutMs: Long): List<Stream> {
+        val start = streams.map { it.seen }
+        withTimeoutOrNull(timeoutMs) {
+            while (lostCamera == null && streams.withIndex().any { (i, s) -> s.seen - start[i] < 3 }) delay(20)
+        }
+        return streams.filterIndexed { i, s -> s.seen - start[i] < 3 }
+    }
+
+    private suspend fun captureStreams(deviceDeg: Int): Pair<List<CapturedFrame>, String> {
         streams.forEach { s -> synchronized(s.frames) { s.frames.clear() }; s.armed = true }
         try {
-            withTimeout(4000) {
+            val done = withTimeoutOrNull(4000) {
                 while (streams.any { s -> synchronized(s.frames) { s.frames.size } < 3 }) delay(10)
+            }
+            if (done == null) {
+                val dead = streams.filter { s -> synchronized(s.frames) { s.frames.isEmpty() } }
+                error("No frames from ${dead.joinToString { it.lens.zoomLabel }.ifEmpty { "some lenses" }} — the camera stopped feeding them")
             }
         } finally {
             streams.forEach { it.armed = false }
@@ -375,7 +394,8 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         val frames = withContext(Dispatchers.Default) {
             streams.zip(chosen).map { (s, f) -> frameOf(s.lens, f, deviceDeg) }
         }
-        return frames to String.format(Locale.US, "Simultaneous (separate cameras), frames matched within %.1f ms", bestSkew / 1e6)
+        val how = if (streamsLogical) "one logical camera" else "separate cameras"
+        return frames to String.format(Locale.US, "Simultaneous (%s), frames matched within %.1f ms", how, bestSkew / 1e6)
     }
 
     // ---------------------------------------------------------------------------------
@@ -408,7 +428,7 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
                 applyAf(this)
             }.build()
             s.setRepeatingRequest(req, null, handler)
-            val frame = withTimeout(8000) { result.await() }
+            val frame = withTimeoutOrNull(8000) { result.await() } ?: error("${lens.zoomLabel} sent no frames")
             runCatching { s.stopRepeating() }
             s.close()
             return frame
@@ -512,8 +532,6 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         device = null
         streams.forEach { runCatching { it.reader.close() } }
         streams = emptyList()
-        syncReaders.forEach { runCatching { it.second.close() } }
-        syncReaders = emptyList()
         runCatching { sweepReader?.close() }
         sweepReader = null
         runCatching { previewSurface?.release() }

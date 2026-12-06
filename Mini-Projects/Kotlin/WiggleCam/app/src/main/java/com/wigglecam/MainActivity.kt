@@ -30,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -200,7 +201,11 @@ class MainActivity : Activity() {
                 WiggleSession.notes = notes
                 startActivity(Intent(this@MainActivity, ReviewActivity::class.java))
             } catch (ce: CancellationException) {
-                throw ce
+                // A timeout is also a CancellationException: report it instead of hanging silently.
+                if (ce !is TimeoutCancellationException) throw ce
+                status.text = "Capture timed out: the camera stopped sending frames"
+                Toast.makeText(this@MainActivity, status.text, Toast.LENGTH_LONG).show()
+                restartPreview()
             } catch (t: Throwable) {
                 status.text = "Capture failed: ${t.message}"
                 Toast.makeText(this@MainActivity, "Capture failed: ${t.message}", Toast.LENGTH_LONG).show()
