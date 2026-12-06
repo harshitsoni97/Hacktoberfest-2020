@@ -129,7 +129,14 @@ class CameraInventory(context: Context) {
             appendLine("No logical multi-camera exposes its physical lenses to apps.")
             appendLine("Lens sync is unavailable: use Lens sequence or Sweep.")
         }
-        logicalGroups.forEach { (lid, phys) -> appendLine("Logical $lid -> physical ${phys.joinToString()}") }
+        logicalGroups.forEach { (lid, phys) ->
+            val sync = when (chars(lid)?.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE)) {
+                CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_CALIBRATED -> "hardware-synced"
+                CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE -> "approx. synced"
+                else -> "sync unknown"
+            }
+            appendLine("Logical $lid -> physical ${phys.joinToString()} ($sync)")
+        }
         appendLine()
         for (l in lenses) {
             appendLine(

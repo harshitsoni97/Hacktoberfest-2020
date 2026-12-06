@@ -8,7 +8,7 @@ such as the Galaxy S26 Ultra but runs on any Android 10+ phone.
 
 | Mode | How it works | Best for |
 |---|---|---|
-| **Lens sync** | Opens the logical multi-camera and routes one stream to each selected physical lens (0.6x / 1x / 3x / 5x). A *single* capture request fires them all, so moving subjects freeze. The app reports the timestamp spread between sensors. | People, pets, water: anything that moves |
+| **Lens sync** | Fires the selected lenses at the same instant. It first tries the logical multi-camera (one capture request; 7 resolutions; full set, then 3-lens and 2-lens subsets; preview on the logical or a physical lens). If the phone refuses, it opens each lens as a separate camera, streams them all and picks the frames whose sensor timestamps are closest. The achieved time spread is shown after capture. | People, pets, water: anything that moves |
 | **Lens sequence** | Opens each lens in turn and grabs a frame from each. Used automatically when the phone refuses to stream the lenses together. | Still subjects |
 | **Sweep** | Records ~1.8 s from the main camera while you slide the phone sideways, then keeps 3–9 evenly spaced frames. AE/AWB are locked during the sweep. | The strongest 3-D effect. Works on any phone |
 
@@ -30,7 +30,7 @@ After capture you **tap the subject**. The app then:
 
 ## Getting good results on an S-series Ultra
 
-* **Hold the phone in landscape.** The rear lenses sit in a vertical column, so in landscape they are side by side and the wiggle is horizontal. The app shows a hint.
+* **Hold the phone in landscape.** The rear lenses sit in a vertical column, so in landscape they are side by side and the wiggle is horizontal. The shutter stays disabled until the phone is horizontal.
 * **Get close.** The lenses are only ~1–2 cm apart, so parallax is small. Subjects 30–80 cm away with a distant background wiggle best.
 * **1x + 3x** is usually the best lens pair. Ultrawide or 5x frames must be cropped and scaled a lot to match, which costs resolution.
 * Want a bigger, more dramatic wiggle? Use **Sweep** and slide 5–15 cm.

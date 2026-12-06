@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private lateinit var sweepRow: LinearLayout
     private lateinit var sweepLabel: TextView
     private lateinit var shutter: Button
+    private lateinit var rotateBanner: TextView
 
     private val selected = LinkedHashSet<String>()
     private var mode = CaptureMode.SYNC
@@ -64,7 +65,14 @@ class MainActivity : Activity() {
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(o: Int) {
                 if (o == ORIENTATION_UNKNOWN) return
-                val d = ((o + 45) / 90 * 90) % 360
+                // Hysteresis: only switch when clearly in a new quadrant (avoids flicker at 45°).
+                val d = when (o) {
+                    in 0..30, in 330..359 -> 0
+                    in 60..120 -> 90
+                    in 150..210 -> 180
+                    in 240..300 -> 270
+                    else -> deviceDeg
+                }
                 if (d != deviceDeg) { deviceDeg = d; updateHint() }
             }
         }
@@ -137,9 +145,31 @@ class MainActivity : Activity() {
         updateHint()
     }
 
+    private val isLandscape get() = deviceDeg == 90 || deviceDeg == 270
+
     private fun onShutter() {
         val e = engine ?: return
         val inv = inventory ?: return
+        if (busy) return
+        if (!isLandscape) {
+            Toast.makeText(this, "Turn the phone horizontal (landscape) first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (mode == CaptureMode.SYNC && !syncReady && selected.size >= 2) {
+            AlertDialog.Builder(this)
+                .setTitle("Lenses can't fire together")
+                .setMessage("This phone refused every way of capturing ${selected.size} lenses at the same instant.\n\n" +
+                    "Shooting them one after another only works for a perfectly still subject.\n\n" +
+                    "Tip: untick lenses so only 1x + 3x are selected — pairs are much more likely to be accepted.")
+                .setPositiveButton("Shoot in sequence") { _, _ -> doCapture(e, inv, forceSequence = true) }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        doCapture(e, inv, forceSequence = false)
+    }
+
+    private fun doCapture(e: CaptureEngine, inv: CameraInventory, forceSequence: Boolean) {
         if (busy) return
         busy = true
         shutter.isEnabled = false
@@ -147,18 +177,19 @@ class MainActivity : Activity() {
             try {
                 previewJob?.join()
                 val lenses = selected.mapNotNull { inv.lens(it) }.sortedBy { it.zoom }
+                val shotDeg = deviceDeg
                 val (frames, notes) = when {
                     mode == CaptureMode.SWEEP -> {
                         for (i in 3 downTo 1) { status.text = "Sweep starts in $i… get ready to slide sideways"; delay(600) }
                         status.text = "SLIDE NOW → keep the subject centred"
-                        e.sweep(1800, sweepCount, deviceDeg)
+                        e.sweep(1800, sweepCount, shotDeg)
                     }
                     lenses.size < 2 -> error("Select at least two lenses")
-                    mode == CaptureMode.SYNC && syncReady -> {
+                    mode == CaptureMode.SYNC && syncReady && !forceSequence -> {
                         status.text = "Capturing all lenses at once…"
-                        e.captureSync(deviceDeg)
+                        e.captureSync(shotDeg)
                     }
-                    else -> e.captureSequence(lenses, deviceDeg) { status.text = it }
+                    else -> e.captureSequence(lenses, shotDeg) { status.text = it }
                 }
                 if (frames.size < 2) error("Need at least two frames")
                 // Reference = 1x lens if present (best quality), else the first frame.
@@ -176,7 +207,7 @@ class MainActivity : Activity() {
                 restartPreview()
             } finally {
                 busy = false
-                shutter.isEnabled = true
+                updateHint()
             }
         }
     }
@@ -185,12 +216,15 @@ class MainActivity : Activity() {
         inv.lenses.firstOrNull { it.zoomLabel == label }?.zoom ?: 99.0
 
     private fun updateHint() {
-        val portrait = deviceDeg == 0 || deviceDeg == 180
         hint.text = when {
-            mode == CaptureMode.SWEEP -> "Tip: 0.3–1 m from the subject works best. Slide ~10 cm, don't rotate."
-            portrait -> "Tip: turn the phone sideways — the lenses then sit side by side and the wiggle is horizontal."
+            !isLandscape -> "Turn the phone horizontal to shoot — the lenses then sit side by side and the wiggle is horizontal."
+            mode == CaptureMode.SWEEP -> "Landscape ✓ — 0.3–1 m from the subject works best. Slide ~10 cm, don't rotate."
             else -> "Landscape ✓ — lenses are side by side. Get close (30–80 cm) for visible parallax."
         }
+        rotateBanner.visibility = if (isLandscape) View.GONE else View.VISIBLE
+        rotateBanner.rotation = if (deviceDeg == 180) 180f else 0f
+        shutter.isEnabled = isLandscape && !busy
+        shutter.alpha = if (isLandscape) 1f else 0.35f
         lensScroll.visibility = if (mode == CaptureMode.SWEEP) View.GONE else View.VISIBLE
         sweepRow.visibility = if (mode == CaptureMode.SWEEP) View.VISIBLE else View.GONE
     }
@@ -211,6 +245,18 @@ class MainActivity : Activity() {
         }
         root.addView(preview, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+        ))
+
+        rotateBanner = TextView(this).apply {
+            text = "↻\nTurn the phone horizontal"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        root.addView(rotateBanner, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
         ))
 
         status = TextView(this).apply {
@@ -283,7 +329,7 @@ class MainActivity : Activity() {
         return root
     }
 
-    private fun updateHintSafe() { if (::lensScroll.isInitialized && ::sweepRow.isInitialized) updateHint() }
+    private fun updateHintSafe() { if (::lensScroll.isInitialized && ::sweepRow.isInitialized && ::shutter.isInitialized) updateHint() }
 
     private fun buildLensChips(inv: CameraInventory) {
         lensRow.removeAllViews()
@@ -308,7 +354,8 @@ class MainActivity : Activity() {
         val inv = inventory ?: return
         AlertDialog.Builder(this)
             .setTitle("Cameras on this phone")
-            .setMessage(inv.describe() + "\nStatus: ${status.text}")
+            .setMessage(inv.describe() + "\nStatus: ${status.text}" +
+                (engine?.syncReport?.takeIf { it.isNotEmpty() }?.let { "\n\nSimultaneous-capture attempts:\n$it" } ?: ""))
             .setPositiveButton("OK", null)
             .show()
     }
