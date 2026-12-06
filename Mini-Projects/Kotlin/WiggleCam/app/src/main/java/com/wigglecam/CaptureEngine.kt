@@ -248,10 +248,9 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
             val built = readers.map { (l, r) -> attachStream(l, r) }
             streams = built
             val dead = try {
-                val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                val req = physicalRequest(dev, set).apply {
                     addTarget(surface)
                     built.forEach { addTarget(it.reader.surface) }
-                    applyAf(this)
                 }.build()
                 s.setRepeatingRequest(req, null, handler)
                 awaitStreams(2500)
@@ -321,10 +320,12 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
                     if (i == 0) outs.add(0, OutputConfiguration(surface))
                     val s = createSession(dev, outs)
                     if (i == 0) session = s else extraSessions += s
-                    val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    val req = (if (route != null) physicalRequest(dev, listOf(lens))
+                    else dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).also {
+                        applyAf(it, runCatching { manager.getCameraCharacteristics(dev.id) }.getOrNull())
+                    }).apply {
                         addTarget(reader.surface)
                         if (i == 0) addTarget(surface)
-                        applyAf(this)
                     }.build()
                     s.setRepeatingRequest(req, null, handler)
                 }
@@ -451,11 +452,35 @@ class CaptureEngine(context: Context, private val inventory: CameraInventory) {
         return size
     }
 
-    private fun applyAf(b: CaptureRequest.Builder) {
-        val modes = openedChars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: return
-        if (modes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+    /** Continuous AF plus lens-distortion correction (keeps ultrawide geometry consistent with the others). */
+    private fun applyAf(b: CaptureRequest.Builder, chars: CameraCharacteristics? = openedChars) {
+        val c = chars ?: return
+        val modes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        if (modes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
+        val dist = c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+        if (dist?.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true) {
+            b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+        }
+    }
+
+    /** Builds a request that also sets per-physical-lens AF and distortion correction where allowed. */
+    private fun physicalRequest(dev: CameraDevice, lenses: List<Lens>): CaptureRequest.Builder {
+        val b = runCatching {
+            dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW, lenses.map { it.id }.toSet())
+        }.getOrElse { return dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).also { applyAf(it) } }
+        applyAf(b)
+        for (l in lenses) runCatching {
+            val c = manager.getCameraCharacteristics(l.id)
+            val dist = c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+            if (dist?.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true) {
+                b.setPhysicalCameraKey(
+                    CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY, l.id,
+                )
+            }
+        }
+        return b
     }
 
     private fun repeat(targets: List<Surface>, lock3A: Boolean = false) {

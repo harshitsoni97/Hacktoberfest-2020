@@ -41,6 +41,11 @@ class ReviewActivity : Activity() {
     private lateinit var saveButtons: List<Button>
 
     private var result: Aligner.Result? = null
+    private var alignment: Aligner.Alignment? = null
+    private var zoomAdjust = 1f
+    private lateinit var zoomRow: LinearLayout
+    private lateinit var zoomLabel: TextView
+    private lateinit var zoomBar: SeekBar
     private var step = 0
     private var delayMs = 110
     private var working = false
@@ -70,6 +75,8 @@ class ReviewActivity : Activity() {
     private fun showReference() {
         handler.removeCallbacks(ticker)
         result = null
+        alignment = null
+        zoomRow.visibility = View.GONE
         saveButtons.forEach { it.isEnabled = false }
         image.setImageBitmap(WiggleSession.frames[0].bitmap)
         info.text = "${WiggleSession.notes}\nTap your subject — it becomes the pivot that stays frozen while everything else wiggles."
@@ -88,23 +95,52 @@ class ReviewActivity : Activity() {
         scope.launch {
             try {
                 val sweep = WiggleSession.mode == CaptureMode.SWEEP
-                val r = withContext(Dispatchers.Default) {
+                val a = withContext(Dispatchers.Default) {
                     Aligner.align(WiggleSession.frames, PointF(pt[0], pt[1]), sweep) { msg ->
                         handler.post { info.text = msg }
                     }
                 }
-                result = r
-                step = 0
-                info.text = "${r.report}\nTap the image to pick a different subject."
-                saveButtons.forEach { it.isEnabled = true }
-                handler.removeCallbacks(ticker)
-                handler.post(ticker)
+                alignment = a
+                zoomAdjust = 1f
+                zoomBar.progress = ZOOM_STEPS / 2
+                zoomRow.visibility = if (sweep) View.GONE else View.VISIBLE
+                info.text = "Rendering…"
+                show(withContext(Dispatchers.Default) { Aligner.render(a, zoomAdjust) })
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 info.text = "Alignment failed: ${t.message}"
             } finally {
                 working = false
+            }
+        }
+    }
+
+    private fun show(r: Aligner.Result) {
+        result = r
+        step = 0
+        info.text = "${r.report}\nTap the image to pick a different subject." +
+            if (WiggleSession.mode != CaptureMode.SWEEP) "\nBackground still pumping in/out? Nudge Zoom match until it only slides sideways." else ""
+        saveButtons.forEach { it.isEnabled = true }
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
+    }
+
+    private fun rerender() {
+        val a = alignment ?: return
+        if (working) return
+        working = true
+        val adj = zoomAdjust
+        scope.launch {
+            try {
+                show(withContext(Dispatchers.Default) { Aligner.render(a, adj) })
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                info.text = "Render failed: ${t.message}"
+            } finally {
+                working = false
+                if (adj != zoomAdjust) rerender()
             }
         }
     }
@@ -210,6 +246,28 @@ class ReviewActivity : Activity() {
             addView(speed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
 
+        zoomLabel = TextView(this).apply { setTextColor(Color.WHITE); text = "Zoom match: 0.0%" }
+        zoomBar = SeekBar(this).apply {
+            max = ZOOM_STEPS; progress = ZOOM_STEPS / 2
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
+                    val pct = (p - ZOOM_STEPS / 2) * 0.25f
+                    zoomAdjust = 1f + pct / 100f
+                    zoomLabel.text = String.format(Locale.US, "Zoom match: %+.2f%%", pct)
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) { rerender() }
+            })
+        }
+        zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            visibility = View.GONE
+            addView(zoomLabel)
+            addView(zoomBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(zoomRow)
+
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
         saveButtons = listOf("Motion Photo", "MP4", "GIF").map { label ->
             Button(this).apply {
@@ -227,5 +285,10 @@ class ReviewActivity : Activity() {
             insets
         }
         return root
+    }
+
+    companion object {
+        /** ±10% in 0.25% steps. */
+        const val ZOOM_STEPS = 80
     }
 }

@@ -9,7 +9,10 @@ import android.graphics.Paint
 import android.graphics.PointF
 import java.util.Locale
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -62,13 +65,24 @@ object Aligner {
 
     private class Match(val x: Float, val y: Float, val score: Float)
 
+    /** Where the subject is in every frame and how each frame is scaled relative to frame 0. */
+    class Alignment(
+        val input: List<CapturedFrame>,
+        val pos: Array<PointF>,
+        val scale: FloatArray,
+        val hint: FloatArray,
+        val score: FloatArray,
+        val order: List<Int>,
+        val sweep: Boolean,
+        val dropped: Int,
+    )
+
     fun align(
         input: List<CapturedFrame>,
         subject: PointF,
         sweep: Boolean,
-        maxOut: Int = 1440,
         progress: (String) -> Unit = {},
-    ): Result {
+    ): Alignment {
         require(input.size >= 2) { "Need at least two frames" }
         val ref = input[0].bitmap
         val n = input.size
@@ -83,9 +97,11 @@ object Aligner {
         val tC = template(refC, subject.x * kc, subject.y * kc, 28)
         val tM = template(refM, subject.x * km, subject.y * km, 72)
         val tF = template(refF, subject.x * kf, subject.y * kf, 144)
+        val grid = gridTemplates(refM, 40)
 
         val pos = Array(n) { PointF(subject.x, subject.y) }
         val scale = FloatArray(n) { 1f }
+        val hints = FloatArray(n) { 1f }
         val score = FloatArray(n) { 1f }
         val refPpt = input[0].pxPerTan
 
@@ -94,33 +110,32 @@ object Aligner {
             val bmp = input[i].bitmap
             val ppt = input[i].pxPerTan
             val hint = if (ppt.isFinite() && refPpt.isFinite() && refPpt > 0f) ppt / refPpt else 1f
+            hints[i] = hint
 
-            // Coarse: full search, several scales.
-            val factors = if (sweep) floatArrayOf(0.97f, 1f, 1.03f) else FloatArray(9) { 0.88f + it * 0.03f }
+            // Coarse: full search over a wide, log-spaced range of scales (lens metadata can be well off).
+            val factors = if (sweep) floatArrayOf(0.94f, 0.97f, 1f, 1.03f, 1.06f)
+            else FloatArray(13) { k -> exp(ln(0.72f) + k * (ln(1.39f) - ln(0.72f)) / 12f) }
             var bestS = hint
             var bestQ = Match(0f, 0f, -2f)
             for (f in factors) {
-                val s = hint * f
-                val m = search(gray(bmp, kc / s), tC, null, null, 0)
-                if (m.score > bestQ.score) { bestQ = m; bestS = s }
+                val sc = hint * f
+                val m = search(gray(bmp, kc / sc), tC, null, null, 0)
+                if (m.score > bestQ.score) { bestQ = m; bestS = sc }
             }
-            var p = PointF(bestQ.x * bestS / kc, bestQ.y * bestS / kc)
             var s = bestS
+            var p = PointF(bestQ.x * s / kc, bestQ.y * s / kc)
 
-            // Mid: local search, fine scale tweak.
-            val midFactors = if (sweep) floatArrayOf(1f) else floatArrayOf(0.988f, 1f, 1.012f)
+            // Mid: locate subject, then measure true scale from a grid of patches across the frame.
             val rM = ceil(km / kc).toInt() * 2 + 4
-            var bestM = Match(0f, 0f, -2f)
-            var bestMS = s
-            for (f in midFactors) {
-                val sc = s * f
-                val m = search(gray(bmp, km / sc), tM, p.x * km / sc, p.y * km / sc, rM)
-                if (m.score > bestM.score) { bestM = m; bestMS = sc }
+            repeat(3) { pass ->
+                val g = gray(bmp, km / s)
+                val m = search(g, tM, p.x * km / s, p.y * km / s, if (pass == 0) rM else 6)
+                p = PointF(m.x * s / km, m.y * s / km)
+                val ratio = gridScale(g, grid, subject.x * km, subject.y * km, m.x, m.y)
+                if (ratio != null) s *= ratio
             }
-            s = bestMS
-            p = PointF(bestM.x * s / km, bestM.y * s / km)
 
-            // Fine: local search with sub-pixel refinement.
+            // Fine: subject position with sub-pixel refinement.
             val rF = ceil(kf / km).toInt() * 2 + 3
             val mf = search(gray(bmp, kf / s), tF, p.x * kf / s, p.y * kf / s, rF)
             pos[i] = PointF(mf.x * s / kf, mf.y * s / kf)
@@ -131,7 +146,6 @@ object Aligner {
         // Drop frames where the subject could not be found, as long as two remain.
         var keep = (0 until n).filter { it == 0 || score[it] >= 0.35f }
         if (keep.size < 2) keep = (0 until n).toList()
-        val dropped = n - keep.size
 
         // Order frames by viewpoint so the playback swings smoothly.
         val order: List<Int> = if (sweep) keep else {
@@ -140,6 +154,18 @@ object Aligner {
             val useX = variance(dx.values) >= variance(dy.values)
             keep.sortedBy { if (useX) dx[it]!! else dy[it]!! }
         }
+        return Alignment(input, pos, scale, hints, score, order, sweep, n - keep.size)
+    }
+
+    /**
+     * Renders the aligned loop. [zoomAdjust] multiplies the scale of every frame except the
+     * reference (manual fine-tune); the subject stays locked either way.
+     */
+    fun render(a: Alignment, zoomAdjust: Float = 1f, maxOut: Int = 1440): Result {
+        val input = a.input
+        val order = a.order
+        val pos = a.pos
+        val scale = FloatArray(a.scale.size) { i -> if (i == 0) 1f else a.scale[i] * zoomAdjust }
 
         // Largest window (in reference pixels) around the subject that every frame can supply.
         var left = Float.MAX_VALUE; var right = Float.MAX_VALUE
@@ -158,7 +184,6 @@ object Aligner {
         val outW = max(2, (cropW * k).toInt() and 1.inv())
         val outH = max(2, (cropH * k).toInt() and 1.inv())
 
-        progress("Rendering…")
         val rendered = order.map { i ->
             val s = scale[i]
             renderCrop(input[i].bitmap, pos[i].x - s * left, pos[i].y - s * top, s * cropW, s * cropH, outW, outH)
@@ -183,16 +208,60 @@ object Aligner {
 
         val count = frames.size
         val loop = if (count == 2) intArrayOf(0, 1) else ((0 until count) + (count - 2 downTo 1)).toIntArray()
-        val primary = if (sweep) count / 2 else refIdx
+        val primary = if (a.sweep) count / 2 else refIdx
         val report = buildString {
             append(String.format(Locale.US, "Output %dx%d · %d frames", outW, outH, count))
-            if (dropped > 0) append(" · dropped $dropped (subject not found)")
+            if (a.dropped > 0) append(" · dropped ${a.dropped} (subject not found)")
             append("\n")
-            append(order.joinToString("  ") { i ->
-                String.format(Locale.US, "%s: match %.2f, scale %.2f", input[i].label, score[i], scale[i])
+            append(order.filter { it != 0 }.joinToString("  ") { i ->
+                String.format(
+                    Locale.US, "%s: match %.2f, zoom ×%.3f (lens data ×%.3f)",
+                    input[i].label, a.score[i], scale[i], a.hint[i],
+                )
             })
         }
         return Result(frames, loop, primary, report)
+    }
+
+    /** A grid of textured patches across the reference (mid level) used to measure scale. */
+    private fun gridTemplates(g: Gray, size: Int): List<Pair<PointF, Template>> {
+        val out = mutableListOf<Pair<PointF, Template>>()
+        for (gy in 1..5) for (gx in 1..5) {
+            val c = PointF(g.w * gx / 6f, g.h * gy / 6f)
+            val t = template(g, c.x, c.y, size)
+            // Skip flat patches (sky, walls): they match anywhere.
+            if (t.norm / (t.w * t.h) < 60.0) continue
+            out += c to t
+        }
+        return out
+    }
+
+    /**
+     * Matches the grid patches in [g] (frame rendered at the current scale estimate) and returns
+     * the residual scale: the median ratio of patch-to-patch distances. Parallax only shifts
+     * patches by depth, so a robust median of many pairs isolates the zoom difference.
+     */
+    private fun gridScale(
+        g: Gray, grid: List<Pair<PointF, Template>>, refSx: Float, refSy: Float, sx: Float, sy: Float,
+    ): Float? {
+        val radius = max(16, (0.05f * max(g.w, g.h)).toInt())
+        val ref = mutableListOf<PointF>()
+        val got = mutableListOf<PointF>()
+        for ((c, t) in grid) {
+            val m = search(g, t, sx + (c.x - refSx), sy + (c.y - refSy), radius)
+            if (m.score >= 0.75f) { ref += c; got += PointF(m.x, m.y) }
+        }
+        if (ref.size < 4) return null
+        val minDist = 0.15f * max(g.w, g.h)
+        val ratios = mutableListOf<Float>()
+        for (a in ref.indices) for (b in a + 1 until ref.size) {
+            val d0 = hypot(ref[a].x - ref[b].x, ref[a].y - ref[b].y)
+            if (d0 < minDist) continue
+            ratios += hypot(got[a].x - got[b].x, got[a].y - got[b].y) / d0
+        }
+        if (ratios.size < 4) return null
+        ratios.sort()
+        return ratios[ratios.size / 2].coerceIn(0.8f, 1.25f)
     }
 
     // ---------------------------------------------------------------------------------
